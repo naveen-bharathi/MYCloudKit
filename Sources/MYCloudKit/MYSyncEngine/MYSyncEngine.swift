@@ -93,6 +93,9 @@ public final class MYSyncEngine: ObservableObject {
     /// Tracks when syncing may resume after a failed pass. Only accessed on the main actor.
     var retryState = SyncRetryState()
     
+    /// Set when a sync pass finds that the user reset their encrypted iCloud data. Only used by the running pass.
+    var didFindEncryptedDataReset = false
+    
     /// Represents the state of a sync operation.
     public enum SyncState {
         case idle
@@ -378,6 +381,13 @@ public final class MYSyncEngine: ObservableObject {
             // Update the retry state before publishing, so observers of `syncState` see it consistently.
             self.applyRetryPolicy(after: state)
             self.syncState = state
+            
+            // Asked even after a failed pass: the retried save of a child fails while its parent isn't uploaded again.
+            // Asked after the pass, so that what the delegate queues starts a new one.
+            if self.didFindEncryptedDataReset {
+                self.didFindEncryptedDataReset = false
+                await self.requestPendingZoneResyncIfNeeded()
+            }
         }
     }
     

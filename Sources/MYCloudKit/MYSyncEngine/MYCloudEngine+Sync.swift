@@ -117,6 +117,18 @@ extension MYSyncEngine {
                     )
                 }
                 
+                // Before the zone is re-created below: afterwards nothing would tell that its other records are gone.
+                let resetZoneIDs = Self.encryptedDataResetZoneIDs(in: modifyRecordsResult)
+                if !resetZoneIDs.isEmpty {
+                    do {
+                        try prepareForEncryptedDataReset(in: resetZoneIDs)
+                    } catch {
+                        logger.log("🛑 Failed to remember an encrypted-data reset, not syncing", error: error)
+                        throw CKError(.internalError) // Keeps every transaction queued, without counting an attempt.
+                    }
+                    didFindEncryptedDataReset = true
+                }
+                
                 var successSavesCount: Int = .zero
                 var failureSavesCount: Int = .zero
                 

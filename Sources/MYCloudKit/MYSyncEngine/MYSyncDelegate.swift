@@ -89,8 +89,9 @@ public protocol MYSyncDelegate: AnyObject {
     /// means the records are durably queued by MYCloudKit; it does not mean that CloudKit has
     /// finished uploading them.
     ///
-    /// MYCloudKit persists unacknowledged group IDs and calls this method again after every
-    /// successful fetch until it returns `true`.
+    /// Called after a fetch or a sync that finds the reset. MYCloudKit persists unacknowledged group IDs
+    /// and calls this method again after every successful fetch until it returns `true`. The same reset
+    /// can be reported more than once, for example by a sync and then by the next fetch.
     ///
     /// - Parameter ids: Group identifiers corresponding to the reset CloudKit zones.
     /// - Returns: `true` only after all local records in every supplied group have been queued.

@@ -128,6 +128,10 @@ extension MYSyncEngine {
             zoneChanges.replaceResults(for: Set(expiredZoneIDs), with: retriedChanges)
         }
         
+        // A reset can also surface here, as an error for the zone, instead of in the database changes.
+        try prepareForEncryptedDataReset(in: zoneChanges.encryptedDataResetZoneIDs)
+        newZoneIDs.removeAll { zoneChanges.encryptedDataResetZoneIDs.contains($0) }
+        
         // Zones that no longer exist are dropped from the caches instead of failing the fetch.
         // They are not reported to the delegate: only CloudKit's own deletion list is trusted for that,
         // since a cached zone can also be missing for other reasons (e.g. a different iCloud account).
@@ -207,8 +211,26 @@ extension MYSyncEngine {
         var expiredZoneErrors: [CKRecordZone.ID: Error] = [:]
         /// Zones that no longer exist on the server.
         var missingZoneIDs: [CKRecordZone.ID] = []
+        /// The user's own zones that are gone because they reset their encrypted iCloud data.
+        var encryptedDataResetZoneIDs: [CKRecordZone.ID] = []
         /// Any other failure, which fails the fetch.
         var errors: [Error] = []
+        
+        /// Sorts a zone's failure by what the fetch has to do about it.
+        mutating func recordFailure(_ error: Error, for zoneID: CKRecordZone.ID) {
+            switch (error as? CKError)?.code {
+                case .changeTokenExpired:
+                    expiredZoneErrors[zoneID] = error
+                case .zoneNotFound, .userDeletedZone:
+                    if MYSyncEngine.isEncryptedDataReset(error, in: zoneID) {
+                        encryptedDataResetZoneIDs.append(zoneID)
+                    } else {
+                        missingZoneIDs.append(zoneID)
+                    }
+                default:
+                    errors.append(error)
+            }
+        }
         
         /// Replaces everything fetched for `zoneIDs` with `retry`, a fetch of only those zones.
         mutating func replaceResults(for zoneIDs: Set<CKRecordZone.ID>, with retry: ZoneChanges) {
@@ -222,6 +244,7 @@ extension MYSyncEngine {
             serverChangeTokens.merge(retry.serverChangeTokens) { _, new in new }
             expiredZoneErrors.merge(retry.expiredZoneErrors) { _, new in new }
             missingZoneIDs.append(contentsOf: retry.missingZoneIDs.filter { !missingZoneIDs.contains($0) })
+            encryptedDataResetZoneIDs.append(contentsOf: retry.encryptedDataResetZoneIDs)
             errors.append(contentsOf: retry.errors)
         }
     }
@@ -273,16 +296,11 @@ extension MYSyncEngine {
                             level: .warning,
                             error: error
                         )
-                        switch (error as? CKError)?.code {
-                            case .changeTokenExpired:
-                                // Reset token if expired
-                                self?.userDefaults.setServerChangeToken(nil, for: zoneID)
-                                changes.expiredZoneErrors[zoneID] = error
-                            case .zoneNotFound, .userDeletedZone:
-                                changes.missingZoneIDs.append(zoneID)
-                            default:
-                                changes.errors.append(error)
+                        if (error as? CKError)?.code == .changeTokenExpired {
+                            // Reset token if expired
+                            self?.userDefaults.setServerChangeToken(nil, for: zoneID)
                         }
+                        changes.recordFailure(error, for: zoneID)
                 }
             }
             
@@ -410,7 +428,44 @@ extension MYSyncEngine {
         cache.deleteEncodedSystemFields(in: Set(zoneIDs.filter { $0.ownerName == CKCurrentUserDefaultName }))
     }
 
-    private func prepareForEncryptedDataReset(in zoneIDs: [CKRecordZone.ID]) throws {
+    /// Whether `error` says that `zoneID` is gone because the user reset their encrypted iCloud data.
+    ///
+    /// Only for the user's own zones: nobody else can re-create a zone and upload its records again.
+    static func isEncryptedDataReset(_ error: Error, in zoneID: CKRecordZone.ID) -> Bool {
+        guard let error = error as? CKError,
+              error.code == .zoneNotFound,
+              zoneID.ownerName == CKCurrentUserDefaultName else {
+            return false
+        }
+        return (error.userInfo[CKErrorUserDidResetEncryptedDataKey] as? NSNumber)?.boolValue == true
+    }
+
+    /// The zones that saves or deletes failed in because of an encrypted-data reset, without duplicates.
+    static func encryptedDataResetZoneIDs(in result: ModifyRecordsResult) -> [CKRecordZone.ID] {
+        var zoneIDs = Set<CKRecordZone.ID>()
+        for (recordID, result) in result.saveResults {
+            if case .failure(let error) = result, isEncryptedDataReset(error, in: recordID.zoneID) {
+                zoneIDs.insert(recordID.zoneID)
+            }
+        }
+        for (recordID, result) in result.deleteResults {
+            if case .failure(let error) = result, isEncryptedDataReset(error, in: recordID.zoneID) {
+                zoneIDs.insert(recordID.zoneID)
+            }
+        }
+        return Array(zoneIDs)
+    }
+
+    func prepareForEncryptedDataReset(in zoneIDs: [CKRecordZone.ID]) throws {
+        try Self.prepareForEncryptedDataReset(in: zoneIDs, userDefaults: userDefaults, cache: cache)
+    }
+
+    /// Remembers that the zones' local records must be uploaded again, then forgets the zones' stale CloudKit metadata.
+    static func prepareForEncryptedDataReset(
+        in zoneIDs: [CKRecordZone.ID],
+        userDefaults: UserDefaults,
+        cache: Cache
+    ) throws {
         guard !zoneIDs.isEmpty else {
             return
         }
@@ -418,9 +473,9 @@ extension MYSyncEngine {
         let uniqueZoneIDs = Array(Set(zoneIDs))
         try cache.addPendingZoneResyncIDs(uniqueZoneIDs)
 
-        discardMetadata(forDeletedZones: uniqueZoneIDs)
+        discardMetadata(forDeletedZones: uniqueZoneIDs, userDefaults: userDefaults, cache: cache)
         for zoneID in uniqueZoneIDs {
-            logger.log(
+            cache.logger.log(
                 "🔐 Encrypted data reset detected for zone '\(zoneID.zoneName)'; local data will be preserved and requested for resync",
                 level: .warning
             )

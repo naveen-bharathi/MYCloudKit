@@ -62,6 +62,81 @@ final class EncryptedDataResetRecoveryTests: XCTestCase {
         XCTAssertFalse(acknowledged)
     }
 
+    // MARK: - Resets reported as an error
+
+    private let ownZone = CKRecordZone.ID(zoneName: "Own", ownerName: CKCurrentUserDefaultName)
+    private let otherZone = CKRecordZone.ID(zoneName: "Other", ownerName: CKCurrentUserDefaultName)
+    private let sharedZone = CKRecordZone.ID(zoneName: "Shared", ownerName: "owner")
+    private let resetError = CKError(.zoneNotFound, userInfo: [CKErrorUserDidResetEncryptedDataKey: NSNumber(value: true)])
+
+    func testZoneFetchFailureFromAResetIsNotJustAMissingZone() {
+        var changes = MYSyncEngine.ZoneChanges()
+
+        changes.recordFailure(resetError, for: ownZone)
+        changes.recordFailure(CKError(.zoneNotFound), for: otherZone)
+
+        XCTAssertEqual(changes.encryptedDataResetZoneIDs, [ownZone])
+        XCTAssertEqual(changes.missingZoneIDs, [otherZone])
+        XCTAssertTrue(changes.errors.isEmpty)
+    }
+
+    func testResetFoundWhenRetryingAnExpiredZoneIsKept() {
+        var changes = MYSyncEngine.ZoneChanges()
+        changes.recordFailure(CKError(.changeTokenExpired), for: ownZone)
+        var retry = MYSyncEngine.ZoneChanges()
+        retry.recordFailure(resetError, for: ownZone)
+
+        changes.replaceResults(for: [ownZone], with: retry)
+
+        XCTAssertEqual(changes.encryptedDataResetZoneIDs, [ownZone])
+        XCTAssertTrue(changes.expiredZoneErrors.isEmpty)
+    }
+
+    func testSaveAndDeleteFailuresFromAResetAreFound() {
+        let result: MYSyncEngine.ModifyRecordsResult = (
+            saveResults: [
+                .init(recordName: "a", zoneID: ownZone): .failure(resetError),
+                .init(recordName: "b", zoneID: ownZone): .failure(resetError)
+            ],
+            deleteResults: [.init(recordName: "c", zoneID: otherZone): .failure(resetError)]
+        )
+
+        XCTAssertEqual(Set(MYSyncEngine.encryptedDataResetZoneIDs(in: result)), [ownZone, otherZone])
+        XCTAssertEqual(MYSyncEngine.encryptedDataResetZoneIDs(in: result).count, 2)
+    }
+
+    /// A first upload fails with a plain `zoneNotFound`, and only its owner can re-create a shared zone.
+    func testOtherMissingZonesAreNotResets() {
+        let notReset = CKError(.zoneNotFound, userInfo: [CKErrorUserDidResetEncryptedDataKey: NSNumber(value: false)])
+
+        XCTAssertFalse(MYSyncEngine.isEncryptedDataReset(CKError(.zoneNotFound), in: ownZone))
+        XCTAssertFalse(MYSyncEngine.isEncryptedDataReset(notReset, in: ownZone))
+        XCTAssertFalse(MYSyncEngine.isEncryptedDataReset(CKError(.userDeletedZone), in: ownZone))
+        XCTAssertFalse(MYSyncEngine.isEncryptedDataReset(resetError, in: sharedZone))
+    }
+
+    /// The request survives a relaunch, so the zone can be re-created straight away.
+    func testAResetIsRememberedAndOnlyItsZoneIsForgotten() throws {
+        let directoryURL = temporaryDirectoryURL()
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+        let suiteName = "MYCloudKitTests-\(UUID().uuidString)"
+        let userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { userDefaults.removePersistentDomain(forName: suiteName) }
+        let cache = makeCache(at: directoryURL)
+        cache.setZoneIDs([ownZone, otherZone])
+        for zoneID in [ownZone, otherZone] {
+            let record = CKRecord(recordType: "Item", recordID: .init(recordName: zoneID.zoneName, zoneID: zoneID))
+            cache.saveEncodedSystemFields(data: record.encodedSystemFields, for: zoneID.zoneName)
+        }
+
+        try MYSyncEngine.prepareForEncryptedDataReset(in: [ownZone, ownZone], userDefaults: userDefaults, cache: cache)
+
+        XCTAssertEqual(makeCache(at: directoryURL).pendingZoneResyncIDs(), [ownZone])
+        XCTAssertEqual(cache.getZoneIDs(), [otherZone])
+        XCTAssertNil(cache.getEncodedSystemFields(for: "Own"))
+        XCTAssertNotNil(cache.getEncodedSystemFields(for: "Other"))
+    }
+
     private func makeCache(at directoryURL: URL) -> MYSyncEngine.Cache {
         .init(
             cacheDirectoryURL: directoryURL,

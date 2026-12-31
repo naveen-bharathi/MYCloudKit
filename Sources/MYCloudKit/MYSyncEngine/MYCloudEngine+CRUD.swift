@@ -34,6 +34,17 @@ extension MYSyncEngine {
             return nil
         }
 
+        // Fail closed: a value marked as encrypted is never uploaded as plain text, or silently left out.
+        let unencryptableKeys = unencryptableKeys(in: record.myProperties)
+        guard unencryptableKeys.isEmpty else {
+            let message = "MYCloudKit cannot sync '\(record.myRecordType)' because CloudKit can't encrypt the value of: "
+                + unencryptableKeys.map { "'\($0)'" }.joined(separator: ", ")
+                + ". Wrap a number, string, date, codable value, or a whole array of numbers, strings or dates in `.encrypted` once."
+            logger.log(message, level: .error)
+            assertionFailure(message)
+            return nil
+        }
+
         var transaction: Transaction = .init(
             id: .init(),
             operationType: .createOrUpdate,
@@ -58,10 +69,7 @@ extension MYSyncEngine {
                     case .asset, .fileURL:
                         break
                     default:
-                        assert(wrapped.isEncryptable, "CloudKit can only encrypt numbers, strings, dates, data and arrays of these")
-                        if wrapped.isEncryptable {
-                            encryptedKeys.insert(key)
-                        }
+                        encryptedKeys.insert(key)
                 }
             }
             switch value {
@@ -362,14 +370,42 @@ extension MYSyncEngine {
     }
 }
 
+extension MYSyncEngine {
+    /// The keys in `properties` whose value uses `.encrypted` in a way CloudKit can't honor, sorted.
+    static func unencryptableKeys(in properties: [String: MYRecordValue]) -> [String] {
+        properties.filter { !$0.value.isEncryptionValid }.keys.sorted()
+    }
+}
+
 private extension MYRecordValue {
-    var isEncryptable: Bool {
+    /// `false` when `.encrypted` wraps something CloudKit can't encrypt, or is used inside an array.
+    var isEncryptionValid: Bool {
         switch self {
-            case .int, .double, .float, .bool, .date, .string, .codable:
-                return true
+            case .encrypted(.asset), .encrypted(.fileURL):
+                return true // CloudKit already encrypts assets.
+            case .encrypted(.array(let values)):
+                return values.allSatisfy(\.isEncryptableElement)
+            case .encrypted(let wrapped):
+                if case .codable = wrapped {
+                    return true
+                }
+                return wrapped.isEncryptableElement
             case .array(let values):
-                return values.allSatisfy(\.isEncryptable)
-            case .asset, .fileURL, .reference, .encrypted:
+                return !values.contains {
+                    if case .encrypted = $0 { return true }
+                    return false
+                }
+            case .int, .double, .float, .bool, .date, .asset, .fileURL, .string, .codable, .reference:
+                return true
+        }
+    }
+
+    /// Whether the value can be an element of an encrypted array. Arrays of codable values aren't supported at all.
+    private var isEncryptableElement: Bool {
+        switch self {
+            case .int, .double, .float, .bool, .date, .string:
+                return true
+            case .codable, .asset, .fileURL, .reference, .array, .encrypted:
                 return false
         }
     }
